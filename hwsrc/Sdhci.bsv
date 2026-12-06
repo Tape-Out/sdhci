@@ -7,12 +7,14 @@ package Sdhci;
 // 读块在 DAT0 上收 512 字节与 CRC16，对了才让软件经 pio 读。
 // 状态只在 step 一条规则里写；驱动 volatile 字段与置中断的 show 另起一条，要排在总线访问之前
 
+import Vector::*;
 import RegIf::*;
 import SdhciRegs::*;
 import SdFrame::*;
 
 typedef struct {
-  Bit#(0) none;
+  Bool bus4;
+  Bool irqInject;
 } SdhciCfg;
 
 interface SdPins;
@@ -39,7 +41,7 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
               Add#(_w2, 16, dw), Add#(_w3, 2, dw), Add#(_w4, 3, dw), Add#(_w5, 32, dw),
               Add#(_w6, 4, dw), Add#(_w7, 6, dw), Add#(_w8, 8, dw));
 
-  SdhciRegsIfc#(aw, dw) r <- mkSdhciRegs;
+  SdhciRegsIfc#(aw, dw) r <- mkSdhciRegs(SdhciRegsCfg { irqInject: cfg.irqInject });
 
   Reg#(Eng)       st     <- mkReg(EIdle);
   Reg#(Resp)      rt     <- mkReg(tagged RespNone);
@@ -62,13 +64,14 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
   Reg#(Dat)        ds     <- mkReg(DNone);
   Reg#(Bit#(4096)) blk    <- mkReg(0);
   Reg#(UInt#(8))   words  <- mkReg(0);
-  Reg#(UInt#(13))  dn     <- mkReg(0);
-  Reg#(Bit#(16))   c16    <- mkReg(0);
-  Reg#(Bit#(16))   crcRx  <- mkReg(0);
-  Reg#(UInt#(16))  dtmo   <- mkReg(0);
-  Reg#(Bit#(4))    tok    <- mkReg(0);
-  Reg#(Bit#(1))    datOr  <- mkReg(1);
-  Reg#(Bit#(1))    datOeR <- mkReg(0);
+  Reg#(UInt#(13))               dn     <- mkReg(0);
+  Vector#(4, Reg#(Bit#(16)))    c16    <- replicateM(mkReg(0));
+  Vector#(4, Reg#(Bit#(16)))    crcRx  <- replicateM(mkReg(0));
+  Reg#(UInt#(16))               dtmo   <- mkReg(0);
+  Reg#(Bit#(4))                 tok    <- mkReg(0);
+  Reg#(Bit#(4))                 datOr  <- mkReg(4'hF);
+  Reg#(Bit#(1))                 datOeR <- mkReg(0);
+  Reg#(Bit#(32))                irqInj[2] <- mkCReg(2, 0);
 
   // 写脉冲在总线方法之后才有，而 step 要在总线方法之前读寄存器：隔一拍，由 CReg 递过去
   Reg#(Bool) go[2]   <- mkCReg(2, False);
@@ -101,6 +104,7 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
       wrP[1] <= True;
       wrV[1] <= r.pio_wr_val;
     end
+    if (cfg.irqInject && r.irq_set_wr) irqInj[1] <= r.irq_set_wr_val;
   endrule
 
   rule show;
@@ -123,7 +127,8 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
     r.clk_stable_in(r.clk_inten);
     // 中断状态使能作用在置位端（与 gpio 同一个道理，见 regmap.md 第二节）
     Bit#(32) en = r.inten;
-    Bit#(11) ev = evs;
+    Bit#(32) inj = cfg.irqInject ? irqInj[0] : 0;
+    Bit#(11) ev = evs | {inj[22:20], inj[5], inj[4], inj[1], inj[19:16], inj[0]};
     if (ev[0] == 1 && en[0] == 1)   r.ints_cmddone_set(1);
     if (ev[1] == 1 && en[16] == 1)  r.ints_cto_set(1);
     if (ev[2] == 1 && en[17] == 1)  r.ints_ccrc_set(1);
@@ -140,6 +145,8 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
                || (ev[8] == 1 && en[20] == 1) || (ev[9] == 1 && en[21] == 1) || (ev[10] == 1 && en[22] == 1);
     r.ints_err_in((anyErr == 1 || errNow) ? 1 : 0);
     r.caps_in(32'h0100_0000);
+    r.arch_id_in(32'h0600_0025);
+    r.cap_in({30'b0, pack(cfg.irqInject), pack(cfg.bus4)});
     r.ver_in(32'h0002_0000);
   endrule
 
@@ -165,13 +172,18 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
     Dat        dsl  = ds;
     Bit#(4096) bk   = blk;
     UInt#(8)   wn   = words;
-    UInt#(13)  nn   = dn;
-    Bit#(16)   cr16 = c16;
-    Bit#(16)   crx  = crcRx;
+    UInt#(13)         nn   = dn;
+    Vector#(4, Bit#(16)) cr16 = newVector;
+    Vector#(4, Bit#(16)) crx  = newVector;
+    for (Integer k = 0; k < 4; k = k + 1) begin
+      cr16[k] = c16[k];
+      crx[k]  = crcRx[k];
+    end
     UInt#(16)  dt   = dtmo;
     Bit#(4)    tk   = tok;
-    Bit#(1)    dout = datOr;
+    Bit#(4)    dout = datOr;
     Bit#(1)    doe  = datOeR;
+    Bool wide  = cfg.bus4 && (r.hctl_bus4 == 1);
     Bool xfer  = False;
     Bool evWr  = False;
     Bool evRd  = False;
@@ -277,7 +289,7 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
     if (rstD[0]) begin
       dsl  = DNone;
       doe  = 0;
-      dout = 1;
+      dout = 4'hF;
     end else begin
       if (done && r.cmd_data == 1 && dsl == DNone) begin
         wn = 0;
@@ -304,17 +316,20 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
           if (rise) begin
             if (nn >= 1) begin
               nn   = 0;
-              cr16 = 0;
+              for (Integer k = 0; k < 4; k = k + 1) cr16[k] = 0;
               dsl  = DSend;
             end else
               nn = nn + 1;
           end
-        // 起始位 0、4096 个数据位、16 位 CRC16、结束位 1，第 4114 个下降沿放开 DAT0
+        // 起始位 0、数据位、16 位 CRC16、结束位 1，放开 DAT
         DSend:
           if (fall) begin
-            if (nn == 4114) begin
+            UInt#(13) endN = wide ? 1042 : 4114;
+            UInt#(13) datN = wide ? 1024 : 4096;
+            UInt#(13) crcN = wide ? 1040 : 4112;
+            if (nn == endN) begin
               doe  = 0;
-              dout = 1;
+              dout = 4'hF;
               dt   = 0;
               tk   = 0;
               nn   = 0;
@@ -322,16 +337,28 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
             end else begin
               doe = 1;
               if (nn == 0)
-                dout = 0;
-              else if (nn <= 4096) begin
-                dout = bk[4095];
-                cr16 = crc16Step(cr16, bk[4095]);
-                bk   = bk << 1;
-              end else if (nn <= 4112) begin
-                dout = cr16[15];
-                cr16 = cr16 << 1;
+                dout = wide ? 4'b0000 : 4'b1110;
+              else if (nn <= datN) begin
+                if (wide) begin
+                  Bit#(4) nib = bk[4095:4092];
+                  dout = nib;
+                  for (Integer k = 0; k < 4; k = k + 1) cr16[k] = crc16Step(cr16[k], nib[k]);
+                  bk = bk << 4;
+                end else begin
+                  dout = {3'b111, bk[4095]};
+                  cr16[0] = crc16Step(cr16[0], bk[4095]);
+                  bk = bk << 1;
+                end
+              end else if (nn <= crcN) begin
+                if (wide) begin
+                  dout = {cr16[3][15], cr16[2][15], cr16[1][15], cr16[0][15]};
+                  for (Integer k = 0; k < 4; k = k + 1) cr16[k] = cr16[k] << 1;
+                end else begin
+                  dout = {3'b111, cr16[0][15]};
+                  cr16[0] = cr16[0] << 1;
+                end
               end else
-                dout = 1;
+                dout = 4'hF;
               nn = nn + 1;
             end
           end
@@ -367,9 +394,9 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
           end
         DWait:
           if (rise) begin
-            if (datIn[0] == 0) begin
+            if ((wide && datIn == 4'b0000) || (!wide && datIn[0] == 0)) begin
               nn   = 1;
-              cr16 = 0;
+              for (Integer k = 0; k < 4; k = k + 1) cr16[k] = 0;
               dsl  = DRecv;
             end else if (dt >= 1024) begin
               eDto = True;
@@ -379,15 +406,28 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
           end
         DRecv:
           if (rise) begin
-            if (nn <= 4096) begin
-              bk   = {bk[4094:0], datIn[0]};
-              cr16 = crc16Step(cr16, datIn[0]);
-            end else if (nn <= 4112)
-              crx = {crx[14:0], datIn[0]};
-            else begin
-              if (crx != cr16)
+            UInt#(13) datN = wide ? 1024 : 4096;
+            UInt#(13) crcN = wide ? 1040 : 4112;
+            if (nn <= datN) begin
+              if (wide) begin
+                bk = {bk[4091:0], datIn};
+                for (Integer k = 0; k < 4; k = k + 1) cr16[k] = crc16Step(cr16[k], datIn[k]);
+              end else begin
+                bk = {bk[4094:0], datIn[0]};
+                cr16[0] = crc16Step(cr16[0], datIn[0]);
+              end
+            end else if (nn <= crcN) begin
+              if (wide) begin
+                for (Integer k = 0; k < 4; k = k + 1) crx[k] = {crx[k][14:0], datIn[k]};
+              end else
+                crx[0] = {crx[0][14:0], datIn[0]};
+            end else begin
+              Bool crcBad = wide ? (crx[0] != cr16[0] || crx[1] != cr16[1] || crx[2] != cr16[2] || crx[3] != cr16[3])
+                                 : (crx[0] != cr16[0]);
+              Bool endBad = wide ? (datIn != 4'b1111) : (datIn[0] == 0);
+              if (crcBad)
                 eDcrc = True;
-              else if (datIn[0] == 0)
+              else if (endBad)
                 eDend = True;
               else begin
                 evRd = True;
@@ -427,8 +467,10 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
     blk    <= bk;
     words  <= wn;
     dn     <= nn;
-    c16    <= cr16;
-    crcRx  <= crx;
+    for (Integer k = 0; k < 4; k = k + 1) begin
+      c16[k]   <= cr16[k];
+      crcRx[k] <= crx[k];
+    end
     dtmo   <= dt;
     tok    <= tk;
     datOr  <= dout;
@@ -438,6 +480,7 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
     rstD[0] <= False;
     rdP[0]  <= False;
     wrP[0]  <= False;
+    irqInj[0] <= 0;
   endrule
 
   interface regs = r.regs;
@@ -446,7 +489,7 @@ module mkSdhci#(SdhciCfg cfg)(SdhciIfc#(aw, dw))
     method Bit#(1) clk = sdclk;
     method Bit#(1) cmdO = cmdOr;
     method Bit#(1) cmdOe = cmdOeR;
-    method Bit#(4) datO = {3'b111, datOr};
+    method Bit#(4) datO = datOr;
     method Bit#(1) datOe = datOeR;
     method Action lines(Bit#(1) cmd, Bit#(4) dat);
       cmdIn <= cmd;

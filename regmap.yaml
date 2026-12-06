@@ -67,7 +67,7 @@ regs:
     offset: 0x28
     desc: host control in the low byte, power control in the next
     fields:
-      - { name: bus4,  bits: "1:1",  sw: rw, hw: r, reset: 0, legal: [ 0 ] }
+      - { name: bus4,  bits: "1:1",  sw: rw, hw: r, reset: 0 }
       - { name: power, bits: "8:8",  sw: rw, hw: r, reset: 0 }
       - { name: volt,  bits: "11:9", sw: rw, hw: r, reset: 0 }
   # 软复位三位只写、读回零：一拍内复位完，驱动轮询它们清零时立刻看到 0
@@ -111,6 +111,19 @@ regs:
     offset: 0x40
     desc: capabilities
     fields: [ { name: val, bits: "31:0", sw: r, hw: w, volatile: true } ]
+  - name: irq_set
+    offset: 0xF0
+    desc: software interrupt injection mask
+    feature: irqInject
+    fields: [ { name: val, bits: "31:0", sw: w, hw: na, swmod: true, wrdata: true, reset: 0 } ]
+  - name: arch_id
+    offset: 0xF4
+    desc: architecture identifier
+    fields: [ { name: val, width: 32, sw: r, hw: w, volatile: true } ]
+  - name: cap
+    offset: 0xF8
+    desc: hardware capability mask
+    fields: [ { name: val, width: 32, sw: r, hw: w, volatile: true } ]
   - name: ver
     offset: 0xFC
     desc: host controller version in the high half

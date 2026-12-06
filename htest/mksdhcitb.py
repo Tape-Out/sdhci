@@ -23,6 +23,10 @@ out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
 out.mkdir(parents=True, exist_ok=True)
 cfg = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
 label = cfg.get("label", "")
+knobs = cfg.get("knobs", {})
+bus4 = bool(knobs.get("bus4", False))
+irq_inj = bool(knobs.get("irqInject", False))
+cap_val = (int(irq_inj) << 1) | int(bus4)
 
 
 def crc_bits(bits, width, poly):
@@ -59,6 +63,7 @@ TEMPLATE = r'''package Sdhci@L@Tb;
 
 // 由 htest/mksdhcitb.py 生成，勿手改
 
+import Vector::*;
 import StmtFSM::*;
 import RegIf::*;
 import Sdhci::*;
@@ -71,7 +76,7 @@ typedef struct {
 
 (* synthesize *)
 module mkSdhci@L@Tb(Empty);
-  SdhciIfc#(8, 32) d <- mkSdhci(SdhciCfg { none: ? });
+  SdhciIfc#(8, 32) d <- mkSdhci(SdhciCfg { bus4: @BUS4@, irqInject: @IRQINJ@ });
 
   // ---------------- 卡模型：CMD 线 ----------------
   Reg#(Bit#(1))   ckPrev   <- mkReg(0);
@@ -94,32 +99,34 @@ module mkSdhci@L@Tb(Empty);
   RWire#(Bit#(3)) injW     <- mkRWire;
 
   // ---------------- 卡模型：DAT0 ----------------
-  Reg#(Bit#(4096)) store     <- mkReg(0);        // 第 5 块
-  Reg#(UInt#(2))   dPh       <- mkReg(0);        // 0 不发，1 发数据块，2 发令牌
-  Reg#(UInt#(2))   dNext     <- mkReg(0);
-  Reg#(UInt#(13))  dCnt      <- mkReg(0);
-  Reg#(Bit#(4096)) dSh       <- mkReg(0);
-  Reg#(Bit#(16))   dCrc      <- mkReg(0);
-  Reg#(Bit#(4))    dTok      <- mkReg(0);
-  Reg#(UInt#(4))   dWait     <- mkReg(0);
-  Reg#(UInt#(8))   dBusyN    <- mkReg(0);
-  Reg#(Bool)       dArmBlk   <- mkReg(False);    // CMD17 的响应发完之后发块
-  Reg#(Bool)       dBad      <- mkReg(False);
-  Reg#(Bool)       dRxWant   <- mkReg(False);    // CMD24 收下了，响应还没发完
-  Reg#(Bool)       dRxArm    <- mkReg(False);    // 等主机的数据块
-  Reg#(Bool)       dRxOn     <- mkReg(False);
-  Reg#(UInt#(13))  dRxCnt    <- mkReg(0);
-  Reg#(Bit#(4096)) dRx       <- mkReg(0);
-  Reg#(Bit#(16))   dRxCrc    <- mkReg(0);
-  Reg#(Bit#(16))   dRxField  <- mkReg(0);
-  Reg#(Bool)       dRefuse   <- mkReg(False);
-  Reg#(Bit#(1))    cardDat   <- mkReg(1);
-  Reg#(UInt#(16))  writes    <- mkReg(0);
-  Reg#(Bit#(16))   lastCrc16 <- mkReg(0);
+  Reg#(Bit#(4096))          store     <- mkReg(0);        // 第 5 块
+  Reg#(UInt#(2))            dPh       <- mkReg(0);        // 0 不发，1 发数据块，2 发令牌
+  Reg#(UInt#(2))            dNext     <- mkReg(0);
+  Reg#(UInt#(13))           dCnt      <- mkReg(0);
+  Reg#(Bit#(4096))          dSh       <- mkReg(0);
+  Vector#(4, Reg#(Bit#(16))) dCrc     <- replicateM(mkReg(0));
+  Reg#(Bit#(4))             dTok      <- mkReg(0);
+  Reg#(UInt#(4))            dWait     <- mkReg(0);
+  Reg#(UInt#(8))            dBusyN    <- mkReg(0);
+  Reg#(Bool)                dArmBlk   <- mkReg(False);    // CMD17 的响应发完之后发块
+  Reg#(Bool)                dBad      <- mkReg(False);
+  Reg#(Bool)                dRxWant   <- mkReg(False);    // CMD24 收下了，响应还没发完
+  Reg#(Bool)                dRxArm    <- mkReg(False);    // 等主机的数据块
+  Reg#(Bool)                dRxOn     <- mkReg(False);
+  Reg#(UInt#(13))           dRxCnt    <- mkReg(0);
+  Reg#(Bit#(4096))          dRx       <- mkReg(0);
+  Vector#(4, Reg#(Bit#(16))) dRxCrc   <- replicateM(mkReg(0));
+  Vector#(4, Reg#(Bit#(16))) dRxField <- replicateM(mkReg(0));
+  Reg#(Bool)                dRefuse   <- mkReg(False);
+  Reg#(Bit#(4))             cardDat   <- mkReg(4'hF);
+  Reg#(UInt#(16))           writes    <- mkReg(0);
+  Reg#(Bit#(16))            lastCrc16 <- mkReg(0);
+  Reg#(Bool)                wideOn    <- mkReg(False);
+  RWire#(Bool)              wideW     <- mkRWire;
 
   Bit#(1) cmdLine = (d.sd.cmdOe == 1 ? d.sd.cmdO : 1) & cardCmd;
-  Bit#(1) cardLine = cardDat & (busyLeft > 0 ? 1'b0 : 1'b1);
-  Bit#(4) datLine  = (d.sd.datOe == 1 ? d.sd.datO : 4'hF) & {3'b111, cardLine};
+  Bit#(4) cardLine = cardDat & {3'b111, busyLeft > 0 ? 1'b0 : 1'b1};
+  Bit#(4) datLine  = (d.sd.datOe == 1 ? d.sd.datO : 4'hF) & cardLine;
 
   function Bit#(7) crc7Step(Bit#(7) c, Bit#(1) b);
     Bit#(1) fb = c[6] ^ b;
@@ -200,7 +207,8 @@ module mkSdhci@L@Tb(Empty);
     UInt#(2)   nx   = dNext;
     UInt#(13)  dc   = dCnt;
     Bit#(4096) dsh  = dSh;
-    Bit#(16)   dcr  = dCrc;
+    Vector#(4, Bit#(16)) dcr = newVector;
+    for (Integer k = 0; k < 4; k = k + 1) dcr[k] = dCrc[k];
     Bit#(4)    tkn  = dTok;
     UInt#(4)   dwt  = dWait;
     UInt#(8)   bn   = dBusyN;
@@ -211,12 +219,18 @@ module mkSdhci@L@Tb(Empty);
     Bool       rxO  = dRxOn;
     UInt#(13)  rc2  = dRxCnt;
     Bit#(4096) rx2  = dRx;
-    Bit#(16)   rcrc = dRxCrc;
-    Bit#(16)   rfld = dRxField;
+    Vector#(4, Bit#(16)) rcrc = newVector;
+    Vector#(4, Bit#(16)) rfld = newVector;
+    for (Integer k = 0; k < 4; k = k + 1) begin
+      rcrc[k] = dRxCrc[k];
+      rfld[k] = dRxField[k];
+    end
     Bool       refu = dRefuse;
-    Bit#(1)    cd   = cardDat;
+    Bit#(4)    cd   = cardDat;
     UInt#(16)  nw   = writes;
     Bit#(16)   l16  = lastCrc16;
+    Bool       wd   = wideOn;
+    if (wideW.wget matches tagged Valid .w) wd = w;
     if (injW.wget matches tagged Valid .k) ij = k;
     if (ck == 1 && ckPrev == 0) begin
       ed = ed + 1;
@@ -300,40 +314,60 @@ module mkSdhci@L@Tb(Empty);
         end
       end
 
-      // DAT0：卡发数据块（起始位、4096 位、CRC16、结束位）或令牌（起始位、三位状态、结束位）
+      // DAT：卡发数据块（起始位、数据位、CRC16、结束位）或令牌（起始位、三位状态、结束位）
       if (ph == 1) begin
+        UInt#(13) datN = wd ? 1024 : 4096;
+        UInt#(13) crcN = wd ? 1040 : 4112;
+        UInt#(13) endN = wd ? 1041 : 4113;
         if (dc == 0) begin
-          cd  = 0;
-          dcr = 0;
-        end else if (dc <= 4096) begin
-          cd  = dsh[4095];
-          dcr = crc16Step(dcr, dsh[4095]);
-          dsh = dsh << 1;
-        end else if (dc <= 4112) begin
-          Bit#(16) c2 = (dc == 4097 && bad4) ? dcr ^ 16'h0001 : dcr;
-          cd  = c2[15];
-          dcr = c2 << 1;
-        end else if (dc == 4113)
-          cd = 1;
+          cd  = wd ? 4'b0000 : 4'b1110;
+          for (Integer k = 0; k < 4; k = k + 1) dcr[k] = 0;
+        end else if (dc <= datN) begin
+          if (wd) begin
+            Bit#(4) nib = dsh[4095:4092];
+            cd = nib;
+            for (Integer k = 0; k < 4; k = k + 1) dcr[k] = crc16Step(dcr[k], nib[k]);
+            dsh = dsh << 4;
+          end else begin
+            cd     = {3'b111, dsh[4095]};
+            dcr[0] = crc16Step(dcr[0], dsh[4095]);
+            dsh    = dsh << 1;
+          end
+        end else if (dc <= crcN) begin
+          if (wd) begin
+            Bit#(4) cbits = 0;
+            for (Integer k = 0; k < 4; k = k + 1) begin
+              Bit#(16) c2 = (dc == datN + 1 && bad4) ? (dcr[k] ^ 16'h0001) : dcr[k];
+              cbits[k] = c2[15];
+              dcr[k] = c2 << 1;
+            end
+            cd = cbits;
+          end else begin
+            Bit#(16) c2 = (dc == 4097 && bad4) ? (dcr[0] ^ 16'h0001) : dcr[0];
+            cd     = {3'b111, c2[15]};
+            dcr[0] = c2 << 1;
+          end
+        end else if (dc == endN)
+          cd = 4'hF;
         else begin
-          cd = 1;
+          cd = 4'hF;
           ph = 0;
         end
         dc = dc + 1;
       end else if (ph == 2) begin
         if (dc == 0)
-          cd = 0;
+          cd = 4'b1110;
         else if (dc <= 4) begin
-          cd  = tkn[3];
+          cd  = {3'b111, tkn[3]};
           tkn = tkn << 1;
         end else begin
-          cd = 1;
+          cd = 4'hF;
           ph = 0;
           bl = bn;
         end
         dc = dc + 1;
       end else begin
-        cd = 1;
+        cd = 4'hF;
         if (dwt > 0) begin
           dwt = dwt - 1;
           if (dwt == 0) begin
@@ -343,25 +377,38 @@ module mkSdhci@L@Tb(Empty);
         end
       end
 
-      // DAT0：收主机的数据块，CRC 对了才收下，令牌之后拉忙
+      // DAT：收主机的数据块，CRC 对了才收下，令牌之后拉忙
       if (rxA && !rxO) begin
-        if (d.sd.datOe == 1 && d.sd.datO[0] == 0) begin
+        if (d.sd.datOe == 1 && (wd ? (d.sd.datO == 4'b0000) : (d.sd.datO[0] == 0))) begin
           rxO  = True;
           rc2  = 1;
-          rcrc = 0;
+          for (Integer k = 0; k < 4; k = k + 1) rcrc[k] = 0;
         end
       end else if (rxO) begin
-        Bit#(1) hb = d.sd.datO[0];
-        if (rc2 <= 4096) begin
-          rx2  = {rx2[4094:0], hb};
-          rcrc = crc16Step(rcrc, hb);
-        end else if (rc2 <= 4112)
-          rfld = {rfld[14:0], hb};
-        else begin
+        UInt#(13) datN = wd ? 1024 : 4096;
+        UInt#(13) crcN = wd ? 1040 : 4112;
+        Bit#(4) hb4 = d.sd.datO;
+        if (rc2 <= datN) begin
+          if (wd) begin
+            rx2 = {rx2[4091:0], hb4};
+            for (Integer k = 0; k < 4; k = k + 1) rcrc[k] = crc16Step(rcrc[k], hb4[k]);
+          end else begin
+            rx2     = {rx2[4094:0], hb4[0]};
+            rcrc[0] = crc16Step(rcrc[0], hb4[0]);
+          end
+        end else if (rc2 <= crcN) begin
+          if (wd) begin
+            for (Integer k = 0; k < 4; k = k + 1) rfld[k] = {rfld[k][14:0], hb4[k]};
+          end else
+            rfld[0] = {rfld[0][14:0], hb4[0]};
+        end else begin
           rxO = False;
           rxA = False;
-          l16 = rfld;
-          Bool ok = rfld == rcrc && hb == 1 && !refu;
+          l16 = rfld[0];
+          Bool crcOk = wd ? (rfld[0] == rcrc[0] && rfld[1] == rcrc[1] && rfld[2] == rcrc[2] && rfld[3] == rcrc[3])
+                          : (rfld[0] == rcrc[0]);
+          Bool endOk = wd ? (hb4 == 4'hF) : (hb4[0] == 1);
+          Bool ok = crcOk && endOk && !refu;
           if (ok) begin
             st5 = rx2;
             nw  = nw + 1;
@@ -396,7 +443,11 @@ module mkSdhci@L@Tb(Empty);
     dNext     <= nx;
     dCnt      <= dc;
     dSh       <= dsh;
-    dCrc      <= dcr;
+    for (Integer k = 0; k < 4; k = k + 1) begin
+      dCrc[k]     <= dcr[k];
+      dRxCrc[k]   <= rcrc[k];
+      dRxField[k] <= rfld[k];
+    end
     dTok      <= tkn;
     dWait     <= dwt;
     dBusyN    <= bn;
@@ -407,12 +458,11 @@ module mkSdhci@L@Tb(Empty);
     dRxOn     <= rxO;
     dRxCnt    <= rc2;
     dRx       <= rx2;
-    dRxCrc    <= rcrc;
-    dRxField  <= rfld;
     dRefuse   <= refu;
     cardDat   <= cd;
     writes    <= nw;
     lastCrc16 <= l16;
+    wideOn    <= wd;
   endrule
 
   rule lines;
@@ -455,8 +505,10 @@ module mkSdhci@L@Tb(Empty);
   endseq;
 
   Stmt test = seq
-    // 一，版本、能力、软复位、内部时钟
+    // 一，版本、能力、软复位、内部时钟、ID
     rd(8'hFC);  chk("host version is 3.00", (rv >> 16) & 32'hFF, 2);
+    rd(8'hF4);  chk("arch_id is 06000025", rv, 32'h0600_0025);
+    rd(8'hF8);  chk("cap matches features", rv, @CAP@);
     rd(8'h40);  chk("capabilities report 3.3 V", (rv >> 24) & 1, 1);
     wr(8'h2C, 32'h0100_0000);
     rd(8'h2C);  chk("the software reset bits read back zero", (rv >> 24) & 7, 0);
@@ -537,7 +589,11 @@ module mkSdhci@L@Tb(Empty);
     chk("CMD7 completes only after the card releases DAT0", zeroExtend(pack(busyLeft)), 0);
     wr(8'h30, 32'hFFFF_FFFF);
 
-    // 六，CMD24 写第 5 块
+    // 六，CMD24 写第 5 块（bus4 开时切 4 位线）
+    if (@BUS4@) seq
+      wr(8'h28, 32'h0000_0F02);
+      action wideW.wset(True); endaction
+    endseq
     wr(8'h08, 5);
     wr(8'h0C, cmdWord(24, 2, True, True) | 32'h0020_0000);
     waitInt(32'h0000_8010);
@@ -549,7 +605,7 @@ module mkSdhci@L@Tb(Empty);
     chk("the block write completes without an error", rv & 32'hFFFF_8002, 32'h0000_0002);
     chk("the block write completes only after the card releases DAT0", zeroExtend(pack(busyLeft)), 0);
     chk("the card takes the block", zeroExtend(pack(writes)), 1);
-    chk("the host sends the block with the right CRC16", zeroExtend(lastCrc16), @CRC16@);
+    if (!@BUS4@) chk("the host sends the block with the right CRC16", zeroExtend(lastCrc16), @CRC16@);
     chk("the card's block sums to the bytes written", sum512(store), @SUM@);
     chk("the card's first byte is the first byte written", zeroExtend(store[4095:4088]), @B0@);
     chk("the card's last byte is the last byte written", zeroExtend(store[7:0]), @B511@);
@@ -622,6 +678,12 @@ module mkSdhci@L@Tb(Empty);
     waitInt(32'h0000_8001);
     chk("a bad CRC7 is no error when the command does not ask for the check", rv & 32'h000F_8001, 1);
     wr(8'h30, 32'hFFFF_FFFF);
+    if (@IRQINJ@) seq
+      wr(8'hF0, 32'h0000_0001);
+      rd(8'h30); chk("irq_set injects cmddone", rv & 1, 1);
+      chk("irq_set raises irq", zeroExtend(pack(d.irq)), 1);
+      wr(8'h30, 32'hFFFF_FFFF);
+    endseq
   endseq;
 
   FSM fsm <- mkFSM(test);
@@ -662,6 +724,9 @@ text = (TEMPLATE.replace("@L@", label)
         .replace("@B0@", f"32'h{data[0]:02X}")
         .replace("@B511@", f"32'h{data[511]:02X}")
         .replace("@CRC16@", f"32'h{CRC16:04X}")
+        .replace("@BUS4@", str(bus4).title())
+        .replace("@IRQINJ@", str(irq_inj).title())
+        .replace("@CAP@", f"32'h{cap_val:08X}")
         .replace("@VERDICT@", verdict))
 (out / f"Sdhci{label}Tb.bsv").write_text(text, encoding="utf-8")
 print(f"  sdhci 行为测试台就位：标签 {label or '（空）'}；CMD0 的 CRC7 {cmd_crc(0, 0):02X}，CMD8(0x1AA) 的 {cmd_crc(8, 0x1AA):02X}，"
